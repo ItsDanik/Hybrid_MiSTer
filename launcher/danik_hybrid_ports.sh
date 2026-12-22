@@ -101,6 +101,13 @@
 # too. That work is done only while the menu is loaded: under a core that is
 # no port of ours a game is running as well.
 #
+# Of the ports' copies only the new ones are read (version 12). Every port
+# brings a copy, and reading all of them every 10 seconds was what was left of
+# the daemon's cost at the menu on a card with many ports. All are read when
+# the daemon starts and every 5 minutes; in between only those whose date is
+# after the look before. A copy that comes with an old date (unpacked from a
+# zip by hand) is therefore taken within 5 minutes instead of 10 seconds.
+#
 # The way of launching a hybrid core (a daemon registered in user-startup.sh
 # that watches /tmp/CORENAME and runs a script from the core's games folder)
 # comes from MiSTer Frontier's Master_Daemon by MiSTer Organize:
@@ -112,7 +119,7 @@
 # under the terms of the GNU General Public License as published by the Free
 # Software Foundation, version 3 of the License.
 
-VERSION=11
+VERSION=12
 SELF=$(readlink -f "$0")
 # DANIK_HYBRID_ROOT and DANIK_HYBRID_TMP: another SD card and /tmp, for testing
 ROOT=${DANIK_HYBRID_ROOT:-/media/fat}
@@ -127,6 +134,9 @@ CORENAME=$TMP/CORENAME
 RBFNAME=$TMP/RBFNAME
 STARTUP=$ROOT/linux/user-startup.sh
 PIDFILE=$TMP/danik_hybrid_ports.pid
+# every how many looks at the ports' copies (one every 10 seconds at the menu)
+# all of them are read, not only the new ones
+ADOPT_ALL_EVERY=30
 LOG=$TMP/danik_hybrid_ports.log
 # what was moved and taken over, kept on the SD card
 HISTORY=$LOGS/dnk/danik_hybrid_ports.log
@@ -280,14 +290,17 @@ nap() {
 }
 
 # Installs the newest copy the ports brought along (games/dnk/*/) over this
-# file, if one is newer than it. True if the file was replaced.
+# file, if one is newer than it. True if the file was replaced. With a file
+# as $1, only the copies written after that file are read (version 12, see
+# run_daemon).
 adopt_newest() {
-    local f v best bestv
+    local f v best bestv since=$1
     version_of "$SELF"
     bestv=${VER:-0}
     best=
     for f in "$DNK"/*/"$MARK"; do
         [ -f "$f" ] || continue
+        [ -z "$since" ] || [ "$f" -nt "$since" ] || continue
         version_of "$f"
         v=$VER
         if [ -n "$v" ] && [ "$v" -gt "$bestv" ]; then
@@ -530,6 +543,7 @@ stop_child() {
 
 run_daemon() {
     local cur newer self_stamp tick changed ref=$TMP/danik_hybrid_ports.stamp
+    local looks=0 since seen=$TMP/danik_hybrid_ports.seen
 
     # The loop below starts no program (version 11, see the header): the
     # files are read by bash itself, "was CORENAME written again" is asked
@@ -598,7 +612,17 @@ run_daemon() {
             changed=
             if [ $((tick % 20)) -eq 0 ]; then
                 [ "$(stat -c %Y "$SELF" 2>/dev/null)" != "$self_stamp" ] && changed=1
-                adopt_newest && changed=1
+                # The ports' copies (version 12): all of them are read at
+                # the first look and at every ADOPT_ALL_EVERY-th after it
+                # (5 minutes), in between only those written since the look
+                # before. $seen.0 and $seen.1 are written in turns, each
+                # before its look, so a copy that comes during a look is
+                # newer than the file the next look compares with.
+                looks=$((looks + 1))
+                since=
+                [ $((looks % ADOPT_ALL_EVERY)) -eq 1 ] || since=$seen.$(((looks + 1) % 2))
+                : > "$seen.$((looks % 2))"
+                adopt_newest "$since" && changed=1
             fi
             if [ -n "$changed" ] && [ -f "$SELF" ]; then
                 log "restarting with the new $SELF"
