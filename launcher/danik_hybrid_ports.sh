@@ -92,6 +92,14 @@
 # be replaced while the daemon is running; the daemon restarts itself with the
 # new file as soon as no game is running.
 #
+# The daemon's loop starts no program (version 11). It ran cat, stat and sleep
+# twice a second, and between games cat and stat again, each a new process:
+# on the MiSTer's ARM that came to 14 to 20% of a processor at the menu and 8%
+# while a port's game ran (measured 2026-12-21, some 20 processes a second),
+# which the game then lacked. Now bash reads the files itself, and the
+# 10-second work between games reads the ports' copies of this file itself
+# too.
+#
 # The way of launching a hybrid core (a daemon registered in user-startup.sh
 # that watches /tmp/CORENAME and runs a script from the core's games folder)
 # comes from MiSTer Frontier's Master_Daemon by MiSTer Organize:
@@ -103,7 +111,7 @@
 # under the terms of the GNU General Public License as published by the Free
 # Software Foundation, version 3 of the License.
 
-VERSION=10
+VERSION=11
 SELF=$(readlink -f "$0")
 # DANIK_HYBRID_ROOT and DANIK_HYBRID_TMP: another SD card and /tmp, for testing
 ROOT=${DANIK_HYBRID_ROOT:-/media/fat}
@@ -195,7 +203,7 @@ launcher_of() {
     local name=$1 engine
     LAUNCH=
     valid_name "$name" || return 1
-    engine=$(cat "$RBFNAME" 2>/dev/null)
+    first_line engine "$RBFNAME"
     if [ -f "$DNK/$name/$LAUNCHER" ]; then
         LAUNCH=$DNK/$name/$LAUNCHER
     elif valid_name "$engine" && [ "${name#"$engine"_}" != "$name" ] && [ -f "$DNK/$engine/$LAUNCHER" ]; then
@@ -235,21 +243,52 @@ make_runnable() {
     done
 }
 
-# VERSION of a copy of this script
+# VERSION of a copy of this script, into VER. In bash alone (version 11, see
+# run_daemon): the daemon asks this of every port's copy every 10 seconds, and
+# sed and head were three processes a copy.
 version_of() {
-    sed -n 's/^VERSION=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1
+    local lines=() line
+    VER=
+    # the file's first 400 lines (VERSION= is after the comment at the top, in
+    # line 106); in a longer file without it there, as before
+    mapfile -t -n 400 lines 2>/dev/null < "$1"
+    for line in "${lines[@]}"; do
+        case "$line" in
+            VERSION= | VERSION=*[!0-9]*) ;;
+            VERSION=*) VER=${line#VERSION=}; return ;;
+        esac
+    done
+    [ ${#lines[@]} -lt 400 ] || VER=$(sed -n 's/^VERSION=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1)
+}
+
+# The first line of a file into the variable $1 (empty without the file), and
+# a wait of $1 seconds: both without starting a program (see run_daemon).
+first_line() {
+    local _l=
+    IFS= read -r _l 2>/dev/null < "$2"
+    printf -v "$1" '%s' "$_l"
+}
+NAP_FD=
+nap() {
+    local _
+    if [ -n "$NAP_FD" ]; then
+        read -r -t "$1" -u "$NAP_FD" _ 2>/dev/null
+        [ $? -gt 128 ] && return
+    fi
+    sleep "$1"
 }
 
 # Installs the newest copy the ports brought along (games/dnk/*/) over this
 # file, if one is newer than it. True if the file was replaced.
 adopt_newest() {
     local f v best bestv
-    bestv=$(version_of "$SELF")
-    bestv=${bestv:-0}
+    version_of "$SELF"
+    bestv=${VER:-0}
     best=
     for f in "$DNK"/*/"$MARK"; do
         [ -f "$f" ] || continue
-        v=$(version_of "$f")
+        version_of "$f"
+        v=$VER
         if [ -n "$v" ] && [ "$v" -gt "$bestv" ]; then
             best=$f
             bestv=$v
@@ -489,7 +528,17 @@ stop_child() {
 }
 
 run_daemon() {
-    local cur stamp self_stamp tick changed
+    local cur newer self_stamp tick changed ref=$TMP/danik_hybrid_ports.stamp
+
+    # The loop below starts no program (version 11, see the header): the
+    # files are read by bash itself, "was CORENAME written again" is asked
+    # with -nt against a file of ours ($ref, written when the answer has been
+    # seen), the wait is a read with a timeout on a pipe nothing writes to,
+    # and this file's own date is looked at with the 10-second work instead of
+    # every time (a new file is taken within 10 seconds, not half a second).
+    rm -f "$ref"
+    # (without the pipe nap falls back to sleep)
+    exec {NAP_FD}<> <(:) || NAP_FD=
 
     echo $$ > "$PIDFILE"
     trap 'stop_child; unlock_moves; rm -f "$PIDFILE"; exit 0' TERM INT
@@ -501,22 +550,22 @@ run_daemon() {
     log "daemon started (version $VERSION, pid $$), ports: $(installed_ports | tr '\n' ' ')$(old_ports | sed 's/^/ (old) /' | tr '\n' ' ')"
     self_stamp=$(stat -c %Y "$SELF" 2>/dev/null)
     CORE=
-    STAMP=
     tick=0
 
     while :; do
-        cur=$(cat "$CORENAME" 2>/dev/null)
+        first_line cur "$CORENAME"
         # Main_MiSTer writes the file again whenever a core is loaded
-        stamp=$(stat -c %Y "$CORENAME" 2>/dev/null)
+        newer=
+        [ "$CORENAME" -nt "$ref" ] && newer=1
 
         # Another core, or the same core loaded again after its launcher ended
-        if [ "$cur" != "$CORE" ] || { [ "$stamp" != "$STAMP" ] && ! child_alive; }; then
+        if [ "$cur" != "$CORE" ] || { [ -n "$newer" ] && ! child_alive; }; then
             if [ -n "$CHILD" ]; then
                 child_alive && log "$CORE -> $cur: stopping its launcher"
                 stop_child
             fi
             CORE=$cur
-            STAMP=$stamp
+            : > "$ref"
             if is_test "$cur"; then
                 log "$cur loaded: a test, left to tools/test_on_mister.sh"
             elif launcher_of "$cur"; then
@@ -526,7 +575,7 @@ run_daemon() {
                 CHILD=$!
             fi
         elif child_alive; then
-            STAMP=$stamp
+            [ -n "$newer" ] && : > "$ref"
         elif [ -n "$CHILD" ]; then
             wait "$CHILD" 2>/dev/null
             log "launcher of $CORE ended (exit code $?)"
@@ -544,8 +593,8 @@ run_daemon() {
             tick=$((tick + 1))
             [ $((tick % 20)) -eq 1 ] && ! updating && migrate_all
             changed=
-            [ "$(stat -c %Y "$SELF" 2>/dev/null)" != "$self_stamp" ] && changed=1
-            if [ -n "$changed" ] || [ $((tick % 20)) -eq 0 ]; then
+            if [ $((tick % 20)) -eq 0 ]; then
+                [ "$(stat -c %Y "$SELF" 2>/dev/null)" != "$self_stamp" ] && changed=1
                 adopt_newest && changed=1
             fi
             if [ -n "$changed" ] && [ -f "$SELF" ]; then
@@ -553,7 +602,7 @@ run_daemon() {
                 exec bash "$SELF" daemon
             fi
         fi
-        sleep 0.5
+        nap 0.5
     done
 }
 
