@@ -98,7 +98,8 @@
 # while a port's game ran (measured 2026-12-21, some 20 processes a second),
 # which the game then lacked. Now bash reads the files itself, and the
 # 10-second work between games reads the ports' copies of this file itself
-# too.
+# too. That work is done only while the menu is loaded: under a core that is
+# no port of ours a game is running as well.
 #
 # The way of launching a hybrid core (a daemon registered in user-startup.sh
 # that watches /tmp/CORENAME and runs a script from the core's games folder)
@@ -588,8 +589,10 @@ run_daemon() {
         # a newer version of this file, which can have been installed over
         # this file or have come with a port; an older file installed over
         # this one is replaced by the newest copy the same way. Not while a
-        # test is loaded: its game is running.
-        if [ -z "$CHILD" ] && ! is_test "$CORE" && ! launcher_of "$CORE"; then
+        # test is loaded: its game is running. And only at the menu (version
+        # 11): under another core, one that is no port of ours, a game is
+        # running just the same.
+        if [ -z "$CHILD" ] && { [ -z "$CORE" ] || [ "$CORE" = MENU ]; } && ! is_test "$CORE" && ! launcher_of "$CORE"; then
             tick=$((tick + 1))
             [ $((tick % 20)) -eq 1 ] && ! updating && migrate_all
             changed=
